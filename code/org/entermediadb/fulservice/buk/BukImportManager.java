@@ -253,12 +253,18 @@ public class BukImportManager
 
 	protected File docsRoot()
 	{
+		return docsRoot(fieldArchive);
+	}
+
+	/** <root>/<employeeId>/<fileId>.<ext>; also read by FulserviceSourcesModule to list and serve the files */
+	public static File docsRoot(MediaArchive inArchive)
+	{
 		String env = System.getenv(DOCS_DIR_ENV);
 		if (env != null && !env.isBlank())
 		{
 			return new File(env);
 		}
-		return new File(fieldArchive.getPageManager().getRepository().getStub("/WEB-INF/data/" + fieldArchive.getCatalogId() + "/buk-docs").getAbsolutePath());
+		return new File(inArchive.getPageManager().getRepository().getStub("/WEB-INF/data/" + inArchive.getCatalogId() + "/buk-docs").getAbsolutePath());
 	}
 
 	/**

@@ -3680,6 +3680,24 @@
 		</property>
 	</bean>
 
+	<bean id="FulserviceGeovModule" class="org.entermediadb.fulservice.geov.FulserviceGeovModule" scope="prototype">
+		<property name="moduleManager">
+			<ref bean="moduleManager" />
+		</property>
+	</bean>
+
+	<bean id="geovSyncSkill" class="org.entermediadb.fulservice.geov.GeovSyncSkill" scope="prototype">
+		<property name="moduleManager">
+			<ref bean="moduleManager" />
+		</property>
+	</bean>
+
+	<bean id="FulserviceSourcesModule" class="org.entermediadb.fulservice.sources.FulserviceSourcesModule" scope="prototype">
+		<property name="moduleManager">
+			<ref bean="moduleManager" />
+		</property>
+	</bean>
+
 	<bean id="handleErrorSkill" class="org.entermediadb.ai.skills.HandleErrorSkill"
 		lazy-init="default" scope="prototype">
 		<property name="moduleManager">
