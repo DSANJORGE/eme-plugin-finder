@@ -20,7 +20,7 @@ import org.openedit.data.Searcher;
 
 /**
  * Stores a file a person uploaded for a source whose automatic import is not available (GeoVictoria
- * attendance Excel, DT certificates). Same storage contract as the automatic importers: the raw file is
+ * attendance Excel, DT certificates, PreviRed certificates, PIEE licencias). Same storage contract as the automatic importers: the raw file is
  * kept on disk under WEB-INF/data/<catalog>/<source>-raw/<yyyy-MM>/, one fsejecucionfuente row
  * (fsrutafuente=human_upload, fstipoejecucion=manual_intake) and one redacted fsregistrocrudo row.
  * GeoVictoria attendance files (.xlsx or .csv) are then read into the attendance tables by
@@ -83,6 +83,16 @@ public class ManualUploadManager
 		if ("dt".equals(inSource))
 		{
 			return new Spec("dt-raw", "dt_upload", "dt_document", false);
+		}
+		if ("previred".equals(inSource))
+		{
+			// contribution certificates / planillas downloaded by a person (route human_download until D-10)
+			return new Spec("previred-raw", "previred_upload", "previred_document", false);
+		}
+		if ("piee".equals(inSource))
+		{
+			// licencias médicas documents from the employer portal (tramitacion.lmempleador.gob.cl)
+			return new Spec("piee-raw", "piee_upload", "piee_document", false);
 		}
 		return null;
 	}

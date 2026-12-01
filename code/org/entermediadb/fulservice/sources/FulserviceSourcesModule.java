@@ -20,11 +20,11 @@ import org.openedit.util.DateStorageUtil;
 
 /**
  * services/fulservice/sources/* for the Submissions dashboard: what each data source (BUK, GeoVictoria,
- * DT) holds, and a manual upload for the sources without a working automatic import.
+ * DT, PreviRed, PIEE) holds, and a manual upload for the sources without a working automatic import.
  */
 public class FulserviceSourcesModule extends BaseMediaModule
 {
-	protected static final String[] SOURCES = { "buk", "geovictoria", "dt" };
+	protected static final String[] SOURCES = { "buk", "geovictoria", "dt", "previred", "piee" };
 
 	/**
 	 * GET summary.json -> {ok, sources:[{id, autoImport, uploadAllowed, empty, records, recordsLabel,
@@ -122,7 +122,7 @@ public class FulserviceSourcesModule extends BaseMediaModule
 		return d == null ? null : new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX").format(d);
 	}
 
-	/** POST upload.json?source=geovictoria|dt, multipart field "file" -> {ok, run} */
+	/** POST upload.json?source=geovictoria|dt|previred|piee, multipart field "file" -> {ok, run} */
 	public void upload(WebPageRequest inReq)
 	{
 		JSONObject out = new JSONObject();
@@ -143,7 +143,7 @@ public class FulserviceSourcesModule extends BaseMediaModule
 		String source = inReq.getRequestParameter("source");
 		if (source == null || !ManualUploadManager.accepts(source))
 		{
-			fail(inReq, out, 400, "bad_source", "Uploads are accepted for geovictoria and dt only");
+			fail(inReq, out, 400, "bad_source", "Uploads are accepted for geovictoria, dt, previred and piee only");
 			return;
 		}
 		FileUploadItem item = null;
@@ -297,7 +297,7 @@ public class FulserviceSourcesModule extends BaseMediaModule
 		inReq.putPageValue("json", out.toJSONString());
 	}
 
-	/** GET files.json?source=dt|geovictoria -> {ok, files:[{id, name, format, size, uploadedAt, actor, status, errorCode}]} */
+	/** GET files.json?source=dt|geovictoria|previred|piee -> {ok, files:[{id, name, format, size, uploadedAt, actor, status, errorCode}]} */
 	public void files(WebPageRequest inReq)
 	{
 		JSONObject out = new JSONObject();
@@ -309,7 +309,7 @@ public class FulserviceSourcesModule extends BaseMediaModule
 		String source = inReq.getRequestParameter("source");
 		if (ManualUploadManager.rawFolder(source) == null)
 		{
-			fail(inReq, out, 400, "bad_source", "Files are listed for geovictoria and dt only");
+			fail(inReq, out, 400, "bad_source", "Files are listed for geovictoria, dt, previred and piee only");
 			return;
 		}
 		MediaArchive archive = getMediaArchive(inReq);
@@ -344,7 +344,7 @@ public class FulserviceSourcesModule extends BaseMediaModule
 
 	/**
 	 * GET download.json?kind=buk&employee=<id>&file=<fileId.ext> or ?kind=raw&id=<fsregistrocrudo id> -> the file bytes.
-	 * Paths are only ever resolved inside buk-docs, geov-raw or dt-raw.
+	 * Paths are only ever resolved inside buk-docs or the upload source's raw folder (geov-raw, dt-raw, previred-raw, piee-raw).
 	 */
 	public void download(WebPageRequest inReq) throws Exception
 	{
