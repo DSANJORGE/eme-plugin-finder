@@ -154,10 +154,10 @@ public class FulserviceSclModule extends BaseMediaModule
 	}
 
 	/**
-	 * GET fulservice/rejections/current.json: what SCL shows as rejected and about to expire as of the
-	 * last run that completed (success or partial). A row is current when that run (or a later one) saw
-	 * it: fscheckedat on or after that run's start. -> {ok, configured, running, asOf, lastRun,
-	 * rejections:[...], expiring:[...]}
+	 * GET fulservice/rejections/current.json: what SCL showed as rejected and about to expire in the latest
+	 * run that read each list. The rows are exactly the ids that run recorded in its scl_capture
+	 * fsregistrocrudo payload (the importer does not rewrite unchanged rows, so there is no per-row
+	 * "last seen" date). -> {ok, configured, running, asOf, lastRun, rejections:[...], expiring:[...]}
 	 */
 	public void rejections(WebPageRequest inReq)
 	{
@@ -171,25 +171,55 @@ public class FulserviceSclModule extends BaseMediaModule
 			return;
 		}
 		MediaArchive archive = getMediaArchive(inReq);
-		Data completed = archive.query("fsejecucionfuente").exact("fssistemafuente", "scl").orgroup("fsestadoejecucion", java.util.List.of("success", "partial")).sort("fsstartedatDown").searchOne();
+		// newest capture that read the rejections, and newest that read the expiring list (usually the same one)
+		java.util.List<String> rejectionIds = null, expiringIds = null;
+		Data rejectionCapture = null;
+		HitTracker captures = archive.query("fsregistrocrudo").exact("fssistemafuente", "scl").exact("fsrecordtype", "scl_capture").sort("datecreatedDown").search();
+		int looked = 0;
+		for (Object o : captures)
+		{
+			if (++looked > 30 || (rejectionIds != null && expiringIds != null))
+			{
+				break;
+			}
+			Data cap = (Data) o;
+			JSONObject payload;
+			try
+			{
+				payload = (JSONObject) new org.json.simple.parser.JSONParser().parse(cap.get("fspayloadjson"));
+			}
+			catch (Exception ex)
+			{
+				continue;
+			}
+			if (rejectionIds == null && payload.get("rejectionIds") instanceof JSONArray)
+			{
+				rejectionIds = strings((JSONArray) payload.get("rejectionIds"));
+				rejectionCapture = cap;
+			}
+			if (expiringIds == null && Boolean.TRUE.equals(payload.get("expiringRead")) && payload.get("expiringIds") instanceof JSONArray)
+			{
+				expiringIds = strings((JSONArray) payload.get("expiringIds"));
+			}
+		}
+		Data asOfRun = rejectionCapture == null || rejectionCapture.get("fsejecucionfuente") == null ? null
+				: (Data) archive.getSearcher("fsejecucionfuente").searchById(rejectionCapture.get("fsejecucionfuente"));
 		out.put("ok", true);
 		out.put("configured", new SclClient().isConfigured());
 		out.put("running", SclImportManager.isRunning());
 		out.put("lastRun", toJson(lastRun(archive, null)));
-		out.put("asOf", completed == null ? null : iso(completed.getValue("fsfinishedat")));
+		out.put("asOf", asOfRun == null ? null : iso(asOfRun.getValue("fsfinishedat")));
 		JSONArray rejections = new JSONArray();
 		JSONArray expiring = new JSONArray();
-		Date since = completed == null ? null : DateStorageUtil.getStorageUtil().parseFromObject(completed.getValue("fsstartedat"));
-		if (since != null)
+		if (rejectionIds != null && !rejectionIds.isEmpty()) // an empty id list must never become "no filter"
 		{
-			Date after = new Date(since.getTime() - 1000);
 			java.util.Map<String, String> criteriaNames = new java.util.HashMap<>();
 			for (Object o : archive.query("fscriteriorechazo").exact("fsplataforma", "scl").search())
 			{
 				Data c = (Data) o;
 				criteriaNames.put(c.getId(), c.getName());
 			}
-			HitTracker hits = archive.query("fsdecisionportal").exact("fsplataforma", "scl").exact("fsestadoportal", "rejected").after("fscheckedat", after).sort("fsobservedatDown").search();
+			HitTracker hits = archive.query("fsdecisionportal").ids(rejectionIds).sort("fsobservedatDown").search();
 			hits.enableBulkOperations();
 			for (Object o : hits)
 			{
@@ -233,7 +263,10 @@ public class FulserviceSclModule extends BaseMediaModule
 				r.put("criteriaIds", ids);
 				rejections.add(r);
 			}
-			HitTracker venc = archive.query("fsvencimientoportal").exact("fsplataforma", "scl").after("fscheckedat", after).sort("fsexpiresat").search();
+		}
+		if (expiringIds != null && !expiringIds.isEmpty())
+		{
+			HitTracker venc = archive.query("fsvencimientoportal").ids(expiringIds).sort("fsexpiresat").search();
 			venc.enableBulkOperations();
 			for (Object o : venc)
 			{
@@ -252,6 +285,16 @@ public class FulserviceSclModule extends BaseMediaModule
 		out.put("rejections", rejections);
 		out.put("expiring", expiring);
 		inReq.putPageValue("json", out.toJSONString());
+	}
+
+	protected static java.util.List<String> strings(JSONArray inArray)
+	{
+		java.util.List<String> out = new java.util.ArrayList<>();
+		for (Object o : inArray)
+		{
+			out.add(String.valueOf(o));
+		}
+		return out;
 	}
 
 	/** yyyy-MM-dd in the portal's time zone */

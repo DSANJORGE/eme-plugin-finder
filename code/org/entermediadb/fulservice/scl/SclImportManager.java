@@ -34,8 +34,10 @@ import org.openedit.hittracker.HitTracker;
  *
  * Writes: fsdecisionportal (one row per rejected document slot and verification), fsvencimientoportal (documents
  * about to expire), fscriteriorechazo (new criteria only, as pendiente), fsregistrocrudo (redacted capture record).
- * Rows seen again in a later run are updated in place (same id) with the new fscheckedat, so "currently rejected"
- * is: fscheckedat on or after the start of the last successful run.
+ * No duplicates: one fsdecisionportal row per SCL document slot (id scl-<act_prog>) and one fsvencimientoportal row
+ * per (mandante, área, contratista, sujeto, documento). A later run writes a row only when something in it changed
+ * (then fsejecucionfuente = that run); unchanged rows are not touched. What is current is the id list each run
+ * keeps in its scl_capture fsregistrocrudo payload (rejectionIds, expiringIds), read by FulserviceSclModule.rejections.
  */
 public class SclImportManager
 {
@@ -111,7 +113,32 @@ public class SclImportManager
 
 	protected static class Counts
 	{
-		long read, written, rejected, expected, expiring;
+		long read, rejected, expected, expiring;
+		/** rows written: new or changed; unchanged = seen but identical, not written */
+		long created, updated, unchanged;
+		final java.util.LinkedHashSet<String> rejectionIds = new java.util.LinkedHashSet<>();
+		final java.util.LinkedHashSet<String> expiringIds = new java.util.LinkedHashSet<>();
+		boolean rejectionsRead, expiringRead;
+
+		long written()
+		{
+			return created + updated;
+		}
+	}
+
+	protected enum Outcome
+	{
+		CREATED, UPDATED, UNCHANGED
+	}
+
+	protected static void count(Counts n, Outcome inOutcome)
+	{
+		switch (inOutcome)
+		{
+			case CREATED -> n.created++;
+			case UPDATED -> n.updated++;
+			default -> n.unchanged++;
+		}
 	}
 
 	protected Data doImport(String inRunType, String inAgentJobId, String inActor, Progress inProgress)
@@ -150,15 +177,16 @@ public class SclImportManager
 
 			// 2. rejected documents, área by área
 			importRejections(tablero, dir, run.getId(), started, n, inProgress);
+			n.rejectionsRead = true;
 
 			// 3. documents about to expire
 			pause();
 			byte[] venc = fieldClient.vencimientos();
 			writeAtomic(new File(dir, "vencimientos.html"), venc);
-			n.expiring = importVencimientos(fieldParser.parseVencimientos(venc), run.getId(), started);
+			importVencimientos(fieldParser.parseVencimientos(venc), run.getId(), started, n);
+			n.expiringRead = true;
 			inProgress.log("info", "Por vencer: " + n.expiring + " documents");
 
-			saveCaptureRecord(dir, run.getId(), started, tablero.rows.size(), n);
 			if (n.rejected > 0)
 			{
 				status = "partial";
@@ -168,18 +196,33 @@ public class SclImportManager
 		}
 		catch (SclException ex)
 		{
-			status = n.written > 0 ? "partial" : "failed";
+			status = n.rejectionsRead ? "partial" : "failed";
 			errorCode = ex.getCode();
 			errorDetail = ex.getMessage();
 			inProgress.log("error", "Import stopped: " + ex.getCode() + " - " + ex.getMessage());
 		}
 		catch (Exception ex)
 		{
-			status = n.written > 0 ? "partial" : "failed";
+			status = n.rejectionsRead ? "partial" : "failed";
 			errorCode = "internal";
 			errorDetail = ex.getClass().getSimpleName() + ": " + ex.getMessage();
 			log.error("SCL import failed", ex);
 			inProgress.log("error", "Import failed: " + errorDetail);
+		}
+
+		if (n.rejectionsRead && dir != null)
+		{
+			try
+			{
+				saveCaptureRecord(dir, run.getId(), started, n);
+			}
+			catch (Exception ex)
+			{
+				status = "failed";
+				errorCode = "internal";
+				errorDetail = "Could not save the capture record: " + ex.getMessage();
+				log.error("SCL capture record failed", ex);
+			}
 		}
 
 		Date finished = new Date();
@@ -187,13 +230,14 @@ public class SclImportManager
 		run.setValue("fssourceasof", finished);
 		run.setValue("fsestadoejecucion", status);
 		run.setValue("fsrecordsread", n.read + n.expiring);
-		run.setValue("fsrecordswritten", n.written + n.expiring);
+		run.setValue("fsrecordswritten", n.written());
 		run.setValue("fsrecordsrejected", n.rejected);
 		run.setValue("fserrorcode", errorCode);
 		run.setValue("fserrordetail", errorDetail);
 		runs.saveData(run);
 		inProgress.log("failed".equals(status) ? "error" : "success",
-				"Finished: " + status + " (" + n.written + " rejections stored of " + n.expected + " on the tablero, " + n.expiring + " por vencer)");
+				"Finished: " + status + " (" + n.rejectionIds.size() + " of " + n.expected + " rejections read, " + n.expiring + " por vencer; "
+						+ n.created + " new, " + n.updated + " changed, " + n.unchanged + " unchanged)");
 		return run;
 	}
 
@@ -236,6 +280,10 @@ public class SclImportManager
 					n.expected--; // vehicles are out of scope (skill: gathering-scl-data)
 					continue;
 				}
+				if (row.actProg != null && n.rejectionIds.contains(row.actProg))
+				{
+					continue; // the same slot listed twice: keep the first
+				}
 				n.read++;
 				if (row.actProg == null)
 				{
@@ -255,106 +303,188 @@ public class SclImportManager
 				{
 					inProgress.log("warning", "Document " + row.actProg + ": " + ex.getMessage() + " (stored without reason)");
 				}
-				saveDecision(decisions, criteria, row, v, areaName, inRunId, inStarted);
-				n.written++;
+				String id = "scl-" + row.actProg;
+				count(n, saveDecision(decisions, criteria, id, row, v, areaName, inRunId, inStarted));
+				n.rejectionIds.add(row.actProg);
 			}
 		}
 		if (n.expected > 0)
 		{
-			inProgress.log("info", "Rechazados: " + n.written + " stored of " + n.expected + " on the tablero" + (criteria.created > 0 ? "; " + criteria.created + " new criteria (pendiente)" : ""));
+			inProgress.log("info", "Rechazados: " + n.rejectionIds.size() + " read of " + n.expected + " on the tablero" + (criteria.created > 0 ? "; " + criteria.created + " new criteria (pendiente)" : ""));
 		}
 	}
 
-	protected void saveDecision(Searcher inDecisions, CriteriaMatcher inCriteria, SclParser.DetailRow inRow, SclParser.Verification inV, String inArea, String inRunId, Date inStarted)
+	/** Creates the slot's row, or updates only when a value changed (a re-review updates the same row). */
+	protected Outcome saveDecision(Searcher inDecisions, CriteriaMatcher inCriteria, String inId, SclParser.DetailRow inRow, SclParser.Verification inV, String inArea, String inRunId, Date inStarted)
 	{
-		// one row per slot and verification: a re-run updates it; a new rejection after a re-upload gets a new row
-		String id = "scl-" + inRow.actProg + "-" + (inV == null || inV.reviewedAt == null ? "x" : inV.reviewedAt.format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss")));
-		MultiValued d = (MultiValued) inDecisions.searchById(id);
-		boolean isNew = d == null;
-		if (isNew)
+		Map<String, Object> values = new java.util.LinkedHashMap<>();
+		values.put("fstenant", "fulservice");
+		values.put("fsplataforma", "scl");
+		values.put("fsexternalid", inRow.actProg);
+		values.put("fssclarea", inArea);
+		values.put("fssclservice", inRow.service);
+		values.put("fsrutnormalized", inRow.rut);
+		values.put("fssubjecttype", inRow.subjectType);
+		values.put("fsrawsubject", inRow.subject);
+		values.put("fsrawdocument", inRow.document);
+		values.put("fsperiod", inRow.period);
+		values.put("fsscheduledat", toDate(inRow.scheduledAt));
+		values.put("fsrawstatus", "rechazado");
+		values.put("fsestadoportal", "rejected");
+		values.put("fsrawtext", inRow.scheduledRaw);
+		values.put("fstipoactor", "agent");
+		values.put("fsactorref", "sclSyncSkill");
+		if (inV != null) // an unreadable verification never wipes what an earlier run read
 		{
-			d = (MultiValued) inDecisions.createNewData();
-			d.setId(id);
-			d.setValue("datecreated", inStarted);
-		}
-		d.setValue("fstenant", "fulservice");
-		d.setValue("fsplataforma", "scl");
-		d.setValue("fsexternalid", inRow.actProg);
-		d.setValue("fssclarea", inArea);
-		d.setValue("fssclservice", inRow.service);
-		d.setValue("fsrutnormalized", inRow.rut);
-		d.setValue("fssubjecttype", inRow.subjectType);
-		d.setValue("fsrawsubject", inRow.subject);
-		d.setValue("fsrawdocument", inRow.document);
-		d.setValue("fsperiod", inRow.period);
-		d.setValue("fsscheduledat", toDate(inRow.scheduledAt));
-		d.setValue("fsrawstatus", "rechazado");
-		d.setValue("fsestadoportal", "rejected");
-		d.setValue("fsrawtext", inRow.scheduledRaw);
-		if (inV != null)
-		{
-			d.setValue("fsuploadedby", inV.uploadedBy);
-			d.setValue("fsuploadedat", toDate(inV.uploadedAt));
-			d.setValue("fsexpiresat", toDate(inV.expiresAt));
-			d.setValue("fsreviewer", inV.reviewer);
-			d.setValue("fsobservedat", toDate(inV.reviewedAt));
-			d.setValue("fsobservedapprox", inV.reviewedAt == null);
-			d.setValue("fsrawcriteria", String.join("\n", inV.criteria));
-			d.setValue("fscriteria", inCriteria.match(inV.criteria, inStarted));
-			d.setValue("fscomment", inV.comment);
+			values.put("fsuploadedby", inV.uploadedBy);
+			values.put("fsuploadedat", toDate(inV.uploadedAt));
+			values.put("fsexpiresat", toDate(inV.expiresAt));
+			values.put("fsreviewer", inV.reviewer);
+			values.put("fsobservedat", toDate(inV.reviewedAt));
+			values.put("fsobservedapprox", inV.reviewedAt == null);
+			values.put("fsrawcriteria", String.join("\n", inV.criteria));
+			values.put("fscriteria", inCriteria.match(inV.criteria, inStarted));
+			values.put("fscomment", inV.comment);
 		}
 		else
 		{
-			d.setValue("fsobservedat", inStarted);
-			d.setValue("fsobservedapprox", true);
+			values.put("fsobservedapprox", true);
+		}
+		return upsert(inDecisions, inId, values, inRunId, inStarted);
+	}
+
+	/**
+	 * Writes the row only when it is new or one of inValues differs from what is stored. On a change,
+	 * fsejecucionfuente / fscheckedat say which run changed it; unchanged rows are left as they are.
+	 */
+	protected Outcome upsert(Searcher inSearcher, String inId, Map<String, Object> inValues, String inRunId, Date inStarted)
+	{
+		Data d = (Data) inSearcher.searchById(inId);
+		boolean created = d == null;
+		if (created)
+		{
+			d = inSearcher.createNewData();
+			d.setId(inId);
+			d.setValue("datecreated", inStarted);
+		}
+		boolean changed = created;
+		for (Map.Entry<String, Object> e : inValues.entrySet())
+		{
+			Object stored = e.getValue() instanceof java.util.Collection && d instanceof MultiValued ? ((MultiValued) d).getValues(e.getKey()) : d.getValue(e.getKey());
+			if (created || !same(stored, e.getValue()))
+			{
+				d.setValue(e.getKey(), e.getValue());
+				changed = true;
+			}
+		}
+		if (!changed)
+		{
+			return Outcome.UNCHANGED;
 		}
 		d.setValue("fscheckedat", inStarted);
 		d.setValue("fsejecucionfuente", inRunId);
-		d.setValue("fstipoactor", "agent");
-		d.setValue("fsactorref", "sclSyncSkill");
-		inDecisions.saveData(d);
+		inSearcher.saveData(d);
+		return created ? Outcome.CREATED : Outcome.UPDATED;
 	}
 
-	protected long importVencimientos(List<SclParser.Expiring> inRows, String inRunId, Date inStarted) throws Exception
+	/** Compares a stored value with a new one: blank = null, dates by instant (second), collections as sets, the rest as text. */
+	protected static boolean same(Object inStored, Object inNew)
+	{
+		Object a = blank(inStored), b = blank(inNew);
+		if (a == null || b == null)
+		{
+			return a == null && b == null;
+		}
+		if (b instanceof Date)
+		{
+			Date stored = org.openedit.util.DateStorageUtil.getStorageUtil().parseFromObject(a);
+			return stored != null && stored.getTime() / 1000 == ((Date) b).getTime() / 1000;
+		}
+		if (b instanceof java.util.Collection)
+		{
+			java.util.Set<String> x = new java.util.TreeSet<>(), y = new java.util.TreeSet<>();
+			if (a instanceof java.util.Collection)
+			{
+				for (Object o : (java.util.Collection<?>) a)
+				{
+					x.add(String.valueOf(o));
+				}
+			}
+			else
+			{
+				x.add(String.valueOf(a));
+			}
+			for (Object o : (java.util.Collection<?>) b)
+			{
+				y.add(String.valueOf(o));
+			}
+			return x.equals(y);
+		}
+		return String.valueOf(a).trim().equals(String.valueOf(b).trim());
+	}
+
+	protected static Object blank(Object inValue)
+	{
+		if (inValue == null || (inValue instanceof String && ((String) inValue).isBlank()))
+		{
+			return null;
+		}
+		if (inValue instanceof java.util.Collection && ((java.util.Collection<?>) inValue).isEmpty())
+		{
+			return null;
+		}
+		return inValue;
+	}
+
+	/**
+	 * One row per (mandante, área, contratista, sujeto, documento): the expiry date is a value, not part of the key,
+	 * so a renewed document updates its row instead of adding one.
+	 */
+	protected void importVencimientos(List<SclParser.Expiring> inRows, String inRunId, Date inStarted, Counts n) throws Exception
 	{
 		Searcher searcher = fieldArchive.getSearcher("fsvencimientoportal");
-		long written = 0;
 		for (SclParser.Expiring e : inRows)
 		{
-			String key = String.join("|", e.mandante, e.area, e.contractor, e.subject, e.document, String.valueOf(e.expiresAt));
+			String key = String.join("|", SclParser.fold(e.mandante), SclParser.fold(e.area), SclParser.fold(e.contractor), SclParser.fold(e.subject), SclParser.fold(e.document));
 			String id = "sclv-" + sha256(key.getBytes(StandardCharsets.UTF_8)).substring(0, 20);
-			Data d = (Data) searcher.searchById(id);
-			if (d == null)
+			if (!n.expiringIds.add(id))
 			{
-				d = searcher.createNewData();
-				d.setId(id);
-				d.setValue("datecreated", inStarted);
+				continue; // listed twice in one reply
 			}
-			d.setValue("fstenant", "fulservice");
-			d.setValue("fsplataforma", "scl");
-			d.setValue("fsrawmandante", e.mandante);
-			d.setValue("fssclarea", e.area);
-			d.setValue("fsrawcontractor", e.contractor);
-			d.setValue("fsrawsubject", e.subject);
-			d.setValue("fsrawdocument", e.document);
-			d.setValue("fsexpiresat", toDate(e.expiresAt));
-			d.setValue("fscheckedat", inStarted);
-			d.setValue("fsejecucionfuente", inRunId);
-			searcher.saveData(d);
-			written++;
+			n.expiring++;
+			Map<String, Object> values = new java.util.LinkedHashMap<>();
+			values.put("fstenant", "fulservice");
+			values.put("fsplataforma", "scl");
+			values.put("fsrawmandante", e.mandante);
+			values.put("fssclarea", e.area);
+			values.put("fsrawcontractor", e.contractor);
+			values.put("fsrawsubject", e.subject);
+			values.put("fsrawdocument", e.document);
+			values.put("fsexpiresat", toDate(e.expiresAt));
+			count(n, upsert(searcher, id, values, inRunId, inStarted));
 		}
-		return written;
 	}
 
 	/** Redacted record of the capture: counts and the folder, no row data (it holds RUTs and names) */
-	protected void saveCaptureRecord(File inDir, String inRunId, Date inStarted, int inAreas, Counts n) throws Exception
+	protected void saveCaptureRecord(File inDir, String inRunId, Date inStarted, Counts n) throws Exception
 	{
 		Searcher raws = fieldArchive.getSearcher("fsregistrocrudo");
 		JSONObject safe = new JSONObject();
-		safe.put("areas", inAreas);
 		safe.put("rejectedOnTablero", n.expected);
-		safe.put("rejectedStored", n.written);
-		safe.put("expiring", n.expiring);
+		safe.put("created", n.created);
+		safe.put("updated", n.updated);
+		safe.put("unchanged", n.unchanged);
+		// what SCL showed in this run (ids only, no personal data): the dashboard lists exactly these rows
+		JSONArray rejIds = new JSONArray();
+		for (String actProg : n.rejectionIds)
+		{
+			rejIds.add("scl-" + actProg);
+		}
+		safe.put("rejectionIds", rejIds);
+		safe.put("expiringRead", n.expiringRead);
+		JSONArray expIds = new JSONArray();
+		expIds.addAll(n.expiringIds);
+		safe.put("expiringIds", expIds);
 		safe.put("path", inDir.getAbsolutePath());
 		JSONArray files = new JSONArray();
 		String[] names = inDir.list();
