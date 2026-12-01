@@ -90,7 +90,10 @@ public class FulserviceSclModule extends BaseMediaModule
 		inReq.putPageValue("json", out.toJSONString());
 	}
 
-	/** Approximation of AgentJobManager.isRepeatDue for display: minute/hour count from last run, others from repeattime. */
+	/**
+	 * Approximation of AgentJobManager.isRepeatDue for display: minute/hour count from last run, others
+	 * from repeattime.
+	 */
 	protected String nextRun(Data inJob, Data inLast)
 	{
 		String period = inJob.get("repeatperiod");
@@ -148,6 +151,118 @@ public class FulserviceSclModule extends BaseMediaModule
 		out.put("total", hits.size());
 		out.put("results", arr);
 		inReq.putPageValue("json", out.toJSONString());
+	}
+
+	/**
+	 * GET fulservice/rejections/current.json: what SCL shows as rejected and about to expire as of the
+	 * last run that completed (success or partial). A row is current when that run (or a later one) saw
+	 * it: fscheckedat on or after that run's start. -> {ok, configured, running, asOf, lastRun,
+	 * rejections:[...], expiring:[...]}
+	 */
+	public void rejections(WebPageRequest inReq)
+	{
+		JSONObject out = new JSONObject();
+		if (inReq.getUser() == null)
+		{
+			inReq.getResponse().setStatus(401);
+			out.put("ok", false);
+			out.put("error", "Login required");
+			inReq.putPageValue("json", out.toJSONString());
+			return;
+		}
+		MediaArchive archive = getMediaArchive(inReq);
+		Data completed = archive.query("fsejecucionfuente").exact("fssistemafuente", "scl").orgroup("fsestadoejecucion", java.util.List.of("success", "partial")).sort("fsstartedatDown").searchOne();
+		out.put("ok", true);
+		out.put("configured", new SclClient().isConfigured());
+		out.put("running", SclImportManager.isRunning());
+		out.put("lastRun", toJson(lastRun(archive, null)));
+		out.put("asOf", completed == null ? null : iso(completed.getValue("fsfinishedat")));
+		JSONArray rejections = new JSONArray();
+		JSONArray expiring = new JSONArray();
+		Date since = completed == null ? null : DateStorageUtil.getStorageUtil().parseFromObject(completed.getValue("fsstartedat"));
+		if (since != null)
+		{
+			Date after = new Date(since.getTime() - 1000);
+			java.util.Map<String, String> criteriaNames = new java.util.HashMap<>();
+			for (Object o : archive.query("fscriteriorechazo").exact("fsplataforma", "scl").search())
+			{
+				Data c = (Data) o;
+				criteriaNames.put(c.getId(), c.getName());
+			}
+			HitTracker hits = archive.query("fsdecisionportal").exact("fsplataforma", "scl").exact("fsestadoportal", "rejected").after("fscheckedat", after).sort("fsobservedatDown").search();
+			hits.enableBulkOperations();
+			for (Object o : hits)
+			{
+				Data d = (Data) o;
+				JSONObject r = new JSONObject();
+				r.put("id", d.getId());
+				r.put("documentId", d.get("fsexternalid"));
+				r.put("area", d.get("fssclarea"));
+				r.put("service", d.get("fssclservice"));
+				r.put("rut", d.get("fsrutnormalized"));
+				r.put("subjectType", d.get("fssubjecttype"));
+				r.put("subject", d.get("fsrawsubject"));
+				r.put("document", d.get("fsrawdocument"));
+				r.put("period", d.get("fsperiod"));
+				r.put("scheduledAt", day(d.getValue("fsscheduledat")));
+				r.put("uploadedBy", d.get("fsuploadedby"));
+				r.put("uploadedAt", iso(d.getValue("fsuploadedat")));
+				r.put("reviewedAt", iso(d.getValue("fsobservedat")));
+				r.put("reviewer", d.get("fsreviewer"));
+				r.put("expiresAt", day(d.getValue("fsexpiresat")));
+				r.put("comment", d.get("fscomment"));
+				JSONArray raw = new JSONArray();
+				String rawCriteria = d.get("fsrawcriteria");
+				if (rawCriteria != null && !rawCriteria.isBlank())
+				{
+					raw.addAll(java.util.Arrays.asList(rawCriteria.split("\\n")));
+				}
+				r.put("criteria", raw);
+				JSONArray ids = new JSONArray();
+				java.util.Collection<String> crit = ((org.openedit.MultiValued) d).getValues("fscriteria");
+				if (crit != null)
+				{
+					for (String id : crit)
+					{
+						JSONObject c = new JSONObject();
+						c.put("id", id);
+						c.put("name", criteriaNames.getOrDefault(id, id));
+						ids.add(c);
+					}
+				}
+				r.put("criteriaIds", ids);
+				rejections.add(r);
+			}
+			HitTracker venc = archive.query("fsvencimientoportal").exact("fsplataforma", "scl").after("fscheckedat", after).sort("fsexpiresat").search();
+			venc.enableBulkOperations();
+			for (Object o : venc)
+			{
+				Data d = (Data) o;
+				JSONObject r = new JSONObject();
+				r.put("id", d.getId());
+				r.put("mandante", d.get("fsrawmandante"));
+				r.put("area", d.get("fssclarea"));
+				r.put("contractor", d.get("fsrawcontractor"));
+				r.put("subject", d.get("fsrawsubject"));
+				r.put("document", d.get("fsrawdocument"));
+				r.put("expiresAt", day(d.getValue("fsexpiresat")));
+				expiring.add(r);
+			}
+		}
+		out.put("rejections", rejections);
+		out.put("expiring", expiring);
+		inReq.putPageValue("json", out.toJSONString());
+	}
+
+	/** yyyy-MM-dd in the portal's time zone */
+	protected String day(Object inDate)
+	{
+		Date d = DateStorageUtil.getStorageUtil().parseFromObject(inDate);
+		if (d == null)
+		{
+			return null;
+		}
+		return d.toInstant().atZone(SclImportManager.PORTAL_ZONE).toLocalDate().toString();
 	}
 
 	public void importNow(WebPageRequest inReq)

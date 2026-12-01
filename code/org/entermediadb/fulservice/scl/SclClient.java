@@ -29,6 +29,8 @@ public class SclClient
 	public static final String ACT_LOGIN = "1001";
 	/** contratista.ajax.php act whose response renders the contractor table */
 	public static final String ACT_CONTRATISTA = "5004";
+	/** Tablero status codes (the third argument of verDetalleResumenActividad) */
+	public static final String ESTADO_RECHAZADO = "3";
 
 	protected final HttpClient fieldHttp;
 	protected final String fieldUser;
@@ -39,7 +41,7 @@ public class SclClient
 	public SclClient()
 	{
 		CookieManager cookies = new CookieManager(null, CookiePolicy.ACCEPT_ALL); // one jar per client = one session per run
-		fieldHttp = HttpClient.newBuilder().cookieHandler(cookies).followRedirects(HttpClient.Redirect.NORMAL).connectTimeout(Duration.ofSeconds(15)).build();
+		fieldHttp = HttpClient.newBuilder().cookieHandler(cookies).followRedirects(HttpClient.Redirect.NEVER).connectTimeout(Duration.ofSeconds(15)).build();
 		fieldUser = System.getenv(USER_ENV);
 		fieldPass = System.getenv(PASS_ENV);
 		String base = System.getenv(BASE_URL_ENV);
@@ -88,27 +90,67 @@ public class SclClient
 		fieldLoggedIn = true;
 	}
 
-	/** @return the raw response body, untouched */
+	/** Tablero resumen (DataTables JSON, one row per área). @return the raw response body, untouched */
 	public byte[] contratista() throws SclException
 	{
 		return data(ACT_CONTRATISTA);
 	}
 
-	/** Posts an act to contratista.ajax.php; logs in first, and once more if the session looks lost. */
+	/** Posts an act to contratista.ajax.php (JSON reply); logs in first, and once more if the session looks lost. */
 	public byte[] data(String inAct) throws SclException
+	{
+		Map<String, String> form = new LinkedHashMap<>();
+		form.put("act", inAct);
+		return call("contratista.ajax.php", form, true);
+	}
+
+	/**
+	 * Tablero "Detalle" list of one área for one status (verDetalleResumenActividad in contratista.js).
+	 * @param inAreaB64 / inContractorB64 the base64 ids exactly as the tablero onclick carries them
+	 * @return HTML fragment with table#actividad_detalle_tbl
+	 */
+	public byte[] detail(String inAreaB64, String inContractorB64, String inEstado) throws SclException
+	{
+		Map<String, String> form = new LinkedHashMap<>();
+		form.put("act_index", "1");
+		form.put("faena", inAreaB64);
+		form.put("contratista", inContractorB64);
+		form.put("estado", inEstado);
+		return call("contratista.ajax.php", form, false);
+	}
+
+	/**
+	 * VERIFICACION modal of one document slot (verUltimoDocumentoActividad in contratista.js).
+	 * @return "file||información de carga||motivos de rechazo||comentarios||ver original||..." (HTML parts)
+	 */
+	public byte[] verification(String inActProg) throws SclException
+	{
+		Map<String, String> form = new LinkedHashMap<>();
+		form.put("act_index", "3");
+		form.put("act_prog", inActProg);
+		return call("contratista.ajax.php", form, false);
+	}
+
+	/** "Mis Vencimientos": documents about to expire (comunes.php act 15). @return HTML with table#table_vencimientos */
+	public byte[] vencimientos() throws SclException
+	{
+		Map<String, String> form = new LinkedHashMap<>();
+		form.put("act", "15");
+		return call("comunes.php", form, false);
+	}
+
+	protected byte[] call(String inEndpoint, Map<String, String> inForm, boolean inJson) throws SclException
 	{
 		if (!fieldLoggedIn)
 		{
 			login();
 		}
-		Map<String, String> form = new LinkedHashMap<>();
-		form.put("act", inAct);
-		byte[] body = post("contratista.ajax.php", form);
-		if (looksLikeLogin(body))
+		byte[] body = post(inEndpoint, inForm);
+		if (looksLikeLogin(body, inJson))
 		{
 			login();
-			body = post("contratista.ajax.php", form);
-			if (looksLikeLogin(body))
+			body = post(inEndpoint, inForm);
+			if (looksLikeLogin(body, inJson))
 			{
 				throw new SclException("auth", "SCL rejected the session after login (bad credentials or changed login flow)");
 			}
@@ -116,17 +158,25 @@ public class SclClient
 		return body;
 	}
 
-	protected boolean looksLikeLogin(byte[] inBody)
+	/**
+	 * Without a session the portal answers 302 to login.php (post() returns null) or, for comunes.php, an empty 200.
+	 * JSON endpoints that answer HTML also mean the login page came back.
+	 */
+	protected boolean looksLikeLogin(byte[] inBody, boolean inJson)
 	{
-		if (inBody == null || inBody.length == 0)
+		if (inBody == null || new String(inBody, StandardCharsets.UTF_8).isBlank())
 		{
 			return true;
 		}
-		// data replies are JSON; an HTML page here means the session was lost and the portal sent the login page
+		if (!inJson)
+		{
+			return false;
+		}
 		String head = new String(inBody, 0, Math.min(inBody.length, 400), StandardCharsets.UTF_8).trim().toLowerCase();
 		return head.startsWith("<");
 	}
 
+	/** @return the body of a 200 reply, or null for a redirect (the portal sends lost sessions to login.php) */
 	protected byte[] post(String inEndpoint, Map<String, String> inForm) throws SclException
 	{
 		String body = inForm.entrySet().stream().map(e -> URLEncoder.encode(e.getKey(), StandardCharsets.UTF_8) + "=" + URLEncoder.encode(e.getValue(), StandardCharsets.UTF_8)).collect(Collectors.joining("&"));
@@ -147,6 +197,10 @@ public class SclClient
 				if (code == 200)
 				{
 					return res.body();
+				}
+				if (code >= 300 && code < 400)
+				{
+					return null;
 				}
 				last = new SclException("http_" + code, "SCL returned HTTP " + code + " for " + inEndpoint);
 				if (code != 429 && code < 500)
