@@ -323,9 +323,10 @@ public class FulserviceSourcesModule extends BaseMediaModule
 			Data run = raw.get("fsejecucionfuente") == null ? null : (Data) archive.getSearcher("fsejecucionfuente").searchById(raw.get("fsejecucionfuente"));
 			JSONObject f = new JSONObject();
 			f.put("id", raw.getId());
-			Object name = payload.get("originalName") != null ? payload.get("originalName") : payload.get("file");
+			java.io.File onDisk = resolveRaw(archive, raw);
+			Object name = payload.get("originalName") != null ? payload.get("originalName") : payload.get("file") != null ? payload.get("file") : onDisk == null ? null : onDisk.getName();
 			f.put("name", name);
-			String file = String.valueOf(payload.get("file"));
+			String file = String.valueOf(payload.get("file") != null ? payload.get("file") : onDisk == null ? "" : onDisk.getName());
 			f.put("format", payload.get("format") != null ? payload.get("format") : file.contains(".") ? file.substring(file.lastIndexOf('.') + 1) : null);
 			f.put("size", raw.get("fsfilesize") != null ? raw.get("fsfilesize") : payload.get("size"));
 			f.put("uploadedAt", iso(raw.getValue("datecreated")));
@@ -333,7 +334,7 @@ public class FulserviceSourcesModule extends BaseMediaModule
 			f.put("route", run == null ? null : run.get("fsrutafuente"));
 			f.put("status", run == null ? null : run.get("fsestadoejecucion"));
 			f.put("errorCode", run == null ? null : run.get("fserrorcode"));
-			f.put("available", resolveRaw(archive, raw) != null);
+			f.put("available", onDisk != null);
 			arr.add(f);
 		}
 		out.put("ok", true);
@@ -410,12 +411,35 @@ public class FulserviceSourcesModule extends BaseMediaModule
 	protected java.io.File resolveRaw(MediaArchive inArchive, Data inRaw)
 	{
 		String folder = ManualUploadManager.rawFolder(inRaw.get("fssistemafuente"));
-		Object path = payload(inRaw).get("path");
-		if (folder == null || path == null)
+		if (folder == null)
 		{
 			return null;
 		}
-		return inside(ManualUploadManager.rawRoot(inArchive, folder), new java.io.File(String.valueOf(path)));
+		java.io.File root = ManualUploadManager.rawRoot(inArchive, folder);
+		Object path = payload(inRaw).get("path");
+		if (path != null)
+		{
+			return inside(root, new java.io.File(String.valueOf(path)));
+		}
+		// Records saved before fspayloadjson was stored have no path: the file name ends in _<run id>.<ext>
+		String run = inRaw.get("fsejecucionfuente");
+		if (run == null || !run.matches("[A-Za-z0-9-]+"))
+		{
+			return null;
+		}
+		java.io.File[] months = root.listFiles(java.io.File::isDirectory);
+		if (months != null)
+		{
+			for (java.io.File month : months)
+			{
+				java.io.File[] hits = month.listFiles((dir, name) -> name.contains("_" + run + ".") && !name.endsWith(".part"));
+				if (hits != null && hits.length == 1)
+				{
+					return inside(root, hits[0]);
+				}
+			}
+		}
+		return null;
 	}
 
 	/** @return the file when it exists and is under the root (no ../ or symlink escapes), else null */
