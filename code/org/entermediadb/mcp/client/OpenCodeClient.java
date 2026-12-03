@@ -1,6 +1,8 @@
 package org.entermediadb.mcp.client;
 
 import java.io.InputStream;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -25,6 +27,7 @@ import org.json.simple.JSONObject;
 import org.openedit.CatalogEnabled;
 import org.openedit.Data;
 import org.openedit.ModuleManager;
+import org.openedit.MultiValued;
 import org.openedit.OpenEditException;
 import org.openedit.util.HttpSharedConnection;
 import org.openedit.util.JSONParser;
@@ -983,6 +986,15 @@ public class OpenCodeClient implements CatalogEnabled
         if( query == null || query.trim().isEmpty()) {
             throw new IllegalArgumentException("Query cannot be null or empty");
         }
+        boolean dailyreuse = isDailyReuseJob(agentJobStep);
+        if (dailyreuse)
+        {
+            SessionStatus reused = reuseTodaysSession(agentJobStep, query);
+            if (reused != null)
+            {
+                return reused;
+            }
+        }
         String title = query.length() > 200 ? query.substring(0, 200) : query;
 
         JSONObject session = createSession(title,workingpath);
@@ -999,7 +1011,78 @@ public class OpenCodeClient implements CatalogEnabled
             status.setLastEventSeq(fieldEventSeq);
         }
         sessionMap.put(agentJobStep.getId(), status);
+        if (dailyreuse)
+        {
+            // Remember the session on the step so later runs today reuse it, even after a restart
+            MultiValued stepdata = agentJobStep.getAgentJobStepData();
+            stepdata.setValue("opencodesessionid", sessionId);
+            stepdata.setValue("opencodesessiondate", new Date());
+            getMediaArchive().saveData("agentjobstep", stepdata);
+        }
         sendPromptAsync(sessionId, query);
+        return status;
+    }
+
+    /** True when the step's agentjob asks to keep one opencode session per day ("sessionreuse" = "daily"). */
+    protected boolean isDailyReuseJob(AgentJobStep agentJobStep)
+    {
+        String jobid = agentJobStep.getAgentJobStepData().get("agentjob");
+        if (jobid == null || jobid.isEmpty())
+        {
+            return false;
+        }
+        Data job = getMediaArchive().getData("agentjob", jobid);
+        return job != null && "daily".equals(job.get("sessionreuse"));
+    }
+
+    /**
+     * Reattaches to the session saved on the step when it was created today and OpenCode still
+     * knows it, so repeating runs of a daily-reuse job share one conversation per day. Sends the
+     * prompt as a new turn on that session. Returns null when a new session is needed (no saved
+     * session, a new day, OpenCode has lost it, or the prompt was rejected).
+     */
+    protected SessionStatus reuseTodaysSession(AgentJobStep agentJobStep, String query)
+    {
+        MultiValued stepdata = agentJobStep.getAgentJobStepData();
+        String sessionid = stepdata.get("opencodesessionid");
+        Date created = stepdata.getDate("opencodesessiondate");
+        if (sessionid == null || created == null)
+        {
+            return null;
+        }
+        LocalDate sessionday = created.toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
+        if (!LocalDate.now().equals(sessionday))
+        {
+            return null; // New day, new session
+        }
+        if (!sessionExists(sessionid))
+        {
+            log.info("OpenCode session " + sessionid + " of step " + agentJobStep.getId() + " is gone; starting a new one");
+            return null;
+        }
+        SessionStatus status = new SessionStatus();
+        status.setSessionId(sessionid);
+        status.setStartDate(new Date());
+        status.setAgentJobStep(stepdata);
+        status.setCompleted(false);
+        // Only events from this point on belong to the new turn.
+        synchronized (fieldRecentEvents)
+        {
+            status.setLastEventSeq(fieldEventSeq);
+        }
+        sessionMap.put(agentJobStep.getId(), status);
+        try
+        {
+            sendPromptAsync(sessionid, query);
+        }
+        catch (RuntimeException ex)
+        {
+            // The session may be busy or gone; fall back to a fresh one
+            log.warn("Could not prompt OpenCode session " + sessionid + " for step " + agentJobStep.getId() + "; starting a new one", ex);
+            sessionMap.remove(agentJobStep.getId());
+            return null;
+        }
+        log.info("Reusing OpenCode session " + sessionid + " for step " + agentJobStep.getId());
         return status;
     }
 

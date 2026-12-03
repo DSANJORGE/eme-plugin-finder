@@ -730,7 +730,7 @@ public class AgentJobManager implements SkillStatusListener, CatalogEnabled
 		{
 			step.setValue("status", "new");
 			step.setValue("errordetails", null);
-			getOpenCodeClient().clearStatus(step.getId()); // Start a new opencode session
+			getOpenCodeClient().clearStatus(step.getId()); // Forget the last run; daily-reuse jobs reattach to today's saved session
 			getMediaArchive().saveData("agentjobstep", step.getAgentJobStepData());
 		}
 		inJob.setValue("status", "new");
