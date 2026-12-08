@@ -344,7 +344,9 @@ public class ChatServer
 				ChatConnection chatConnection = (ChatConnection) iterator.next();
 				String connectionUser = chatConnection.getUserId();
 				// log.info("Sending message to: " + connectionUser);
-				if (userids != null && userids.contains(connectionUser))
+				// The shared public "anonymous" user must not match by name, or every public visitor would
+				// receive every other visitor's messages; they get theirs through the channel match below
+				if (userids != null && userids.contains(connectionUser) && !ChatModule.ANONYMOUS_USER.equals(connectionUser))
 				{
 					// User is onTeam and connected, send message
 					chatConnection.sendMessage(inMap);

@@ -488,6 +488,32 @@ public class ChatModule extends BaseMediaModule
 		}
 	}
 
+	/** Channel type of the public (no login) sales bot chat. */
+	public static final String PUBLIC_CHANNEL_TYPE = "emesalesbotchat";
+
+	/** The user a public visitor chats as. Every visitor shares it; the channel id is what separates them. */
+	public static final String ANONYMOUS_USER = "anonymous";
+
+	/**
+	 * History of a public sales bot channel. Only channels of {@link #PUBLIC_CHANNEL_TYPE} are served, so this
+	 * cannot be used to read anyone's private chat.
+	 */
+	public void loadPublicChannelHistory(WebPageRequest inReq)
+	{
+		MediaArchive archive = getMediaArchive(inReq);
+		String channelid = inReq.getRequestParameter("channel");
+		if (channelid == null)
+		{
+			return;
+		}
+		Data channel = archive.getCachedData("channel", channelid);
+		if (channel == null || !PUBLIC_CHANNEL_TYPE.equals(channel.get("channeltype")))
+		{
+			return;
+		}
+		inReq.putPageValue("messages", archive.query("chatterbox").exact("channel", channelid).not("messagetype", "system").sort("dateDown").search(inReq));
+	}
+
 	/**
 	 * Load existing channel or creates new
 	 * 
@@ -514,6 +540,11 @@ public class ChatModule extends BaseMediaModule
 		if (channel != null)
 		{
 			currentchannel = (MultiValued) archive.getCachedData("channel", channel);
+			if (currentchannel != null && PUBLIC_CHANNEL_TYPE.equals(inReq.findValue("channeltype")) && !PUBLIC_CHANNEL_TYPE.equals(currentchannel.get("channeltype")))
+			{
+				// The public endpoint must never attach to someone's private channel
+				currentchannel = null;
+			}
 			if (currentchannel != null)
 			{
 				inReq.putPageValue("currentchannel", currentchannel);
@@ -532,14 +563,27 @@ public class ChatModule extends BaseMediaModule
 			channeldatamodule = inReq.findValue("module");
 		}
 
-		String entityid = inReq.getRequestParameter("dataid");
-		if (entityid == null)
+		String entityid = null;
+		if (PUBLIC_CHANNEL_TYPE.equals(channeltype))
 		{
-			entityid = inReq.getRequestParameter("entityid");
+			// The public bot answers as the profile fixed in its xconf; a visitor cannot pick another one
+			entityid = inReq.findActionValue("entityid");
+			if (entityid == null)
+			{
+				entityid = inReq.findValue("entityid");
+			}
 		}
-		if (entityid == null)
+		else
 		{
-			entityid = inReq.findValue("entityid");
+			entityid = inReq.getRequestParameter("dataid");
+			if (entityid == null)
+			{
+				entityid = inReq.getRequestParameter("entityid");
+			}
+			if (entityid == null)
+			{
+				entityid = inReq.findValue("entityid");
+			}
 		}
 
 		if ("librarycollection".equals(channeldatamodule))
@@ -554,7 +598,10 @@ public class ChatModule extends BaseMediaModule
 		if ("emeprofile".equals(channeldatamodule))
 		{
 			Data emeprofile = (Data) inReq.getPageValue("myemeprofile");
-			entityid = emeprofile.getId();
+			if (emeprofile != null && !PUBLIC_CHANNEL_TYPE.equals(channeltype))
+			{
+				entityid = emeprofile.getId();
+			}
 		}
 
 		Data entity = (Data) inReq.getPageValue("entity");
@@ -568,7 +615,8 @@ public class ChatModule extends BaseMediaModule
 			entity = archive.getCachedData(channeldatamodule, entityid);
 		}
 
-		boolean createnew = Boolean.parseBoolean(inReq.getRequestParameter("createnew"));
+		// The public sales bot has no user to find an old channel by: every visit gets its own channel
+		boolean createnew = Boolean.parseBoolean(inReq.getRequestParameter("createnew")) || PUBLIC_CHANNEL_TYPE.equals(channeltype);
 
 		// Search channel
 		if (currentchannel == null && !createnew)
@@ -593,7 +641,16 @@ public class ChatModule extends BaseMediaModule
 
 		// Create New Channel
 		User user = inReq.getUser();
-		if (user == null)
+		String channeluser = null;
+		if (user != null)
+		{
+			channeluser = user.getUserName();
+		}
+		else if (PUBLIC_CHANNEL_TYPE.equals(channeltype))
+		{
+			channeluser = ANONYMOUS_USER;
+		}
+		else
 		{
 			throw new IllegalArgumentException("User is required");
 		}
@@ -601,7 +658,7 @@ public class ChatModule extends BaseMediaModule
 		String channelname = null;
 		if ("emeprofile".equals(channeldatamodule))
 		{
-			channelname = user.getScreenName();;
+			channelname = user != null ? user.getScreenName() : (entity != null ? entity.getName() : null);
 		}
 		else if (entity != null)
 		{
@@ -613,7 +670,7 @@ public class ChatModule extends BaseMediaModule
 		currentchannel.setValue("searchtype", channeldatamodule);
 		currentchannel.setValue("dataid", entityid);
 
-		currentchannel.setValue("user", user.getUserName());
+		currentchannel.setValue("user", channeluser);
 		currentchannel.setValue("channeltype", channeltype);
 
 		Calendar now = Calendar.getInstance();
